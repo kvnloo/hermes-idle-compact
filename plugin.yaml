@@ -1,0 +1,6 @@
+name: idle-compact
+version: "0.1.0"
+description: Cache-TTL-aware automatic idle compaction for Hermes Agent — summarizes stale context when returning after prompt cache expiry, without breaking warm 1h caches.
+author: kvnloo
+requires_hermes: ">=0.23.4"
+license: MIT
