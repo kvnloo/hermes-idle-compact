@@ -12,7 +12,21 @@ from typing import Any, Callable, Mapping, Optional
 
 from agent.context_engine import ContextEngine
 
-from .config import IdleCompactConfig, load_hermes_config_readonly, load_idle_compact_config
+from .capsule import (
+    CAPSULE_BEGIN,
+    SUMMARY_END_MARKER,
+    HandoffCapsule,
+    extract_handoff_capsule,
+    render_handoff_capsule,
+    strip_handoff_capsules,
+    trim_tool_envelopes_in_messages,
+)
+from .config import (
+    IdleCompactConfig,
+    coerce_threshold_tokens_cap,
+    load_hermes_config_readonly,
+    load_idle_compact_config,
+)
 from .ttl import extract_observed_cache_ttl_seconds, resolve_cache_ttl_seconds
 
 logger = logging.getLogger(__name__)
@@ -30,6 +44,7 @@ _NON_HUMAN_PREFIXES: tuple[str, ...] = (
     "[CONTEXT COMPACTION",
     "[CONTEXT SUMMARY]:",
     "[IDLE COMPACTION HANDOFF]",
+    CAPSULE_BEGIN,
     '[Cronjob "',
     "[IMPORTANT: Background process ",
     "[System:",
@@ -84,7 +99,12 @@ def _is_compaction_summary(msg: Mapping[str, Any]) -> bool:
     if bool(msg.get("_compressed_summary")):
         return True
     text = _extract_text(msg.get("content")).lstrip()
-    return text.startswith("[CONTEXT SUMMARY]:") or text.startswith("[CONTEXT COMPACTION")
+    return (
+        text.startswith("[CONTEXT SUMMARY]:")
+        or text.startswith("[CONTEXT COMPACTION")
+        or text.startswith("[IDLE COMPACTION HANDOFF]")
+        or text.startswith(CAPSULE_BEGIN)
+    )
 
 
 def _rough_messages_tokens(messages: list[dict[str, Any]]) -> int:
@@ -166,11 +186,88 @@ def _find_last_visible_assistant_reply(
     return None, None
 
 
+def _resolve_initial_threshold_tokens_cap(
+    *,
+    explicit_config: bool,
+    config: IdleCompactConfig,
+    hermes_cfg: Mapping[str, Any],
+) -> Optional[int]:
+    """Resolve initial ``threshold_tokens_cap`` precedence cleanly.
+
+    1. Explicit ``config`` object or explicit ``idle_compact.threshold_tokens_cap`` /
+       ``idle_compact.handoff_threshold_tokens_cap``.
+    2. Explicit ``compression.threshold_tokens`` in ``hermes_cfg``.
+    3. ``IdleCompactConfig`` default (180,000 tokens).
+    """
+    if explicit_config:
+        return coerce_threshold_tokens_cap(config.threshold_tokens_cap)
+    idle_section = hermes_cfg.get("idle_compact")
+    if isinstance(idle_section, Mapping) and (
+        "threshold_tokens_cap" in idle_section or "handoff_threshold_tokens_cap" in idle_section
+    ):
+        return coerce_threshold_tokens_cap(config.threshold_tokens_cap)
+    comp_cfg = hermes_cfg.get("compression")
+    if isinstance(comp_cfg, Mapping) and "threshold_tokens" in comp_cfg:
+        return coerce_threshold_tokens_cap(comp_cfg.get("threshold_tokens"))
+    return coerce_threshold_tokens_cap(config.threshold_tokens_cap)
+
+
+def _insert_capsule_into_text(text: str, capsule_text: str) -> str:
+    """Replace any stale capsule in ``text`` and insert ``capsule_text`` cleanly."""
+    cleaned = strip_handoff_capsules(text)
+    if SUMMARY_END_MARKER in cleaned:
+        before, marker, after = cleaned.rpartition(SUMMARY_END_MARKER)
+        before_s = before.rstrip()
+        if before_s:
+            return f"{before_s}\n\n{capsule_text}\n\n{marker}{after}"
+        return f"{capsule_text}\n\n{marker}{after}"
+    cleaned_s = cleaned.rstrip()
+    return f"{cleaned_s}\n\n{capsule_text}" if cleaned_s else capsule_text
+
+
+def _inject_capsule_into_message(msg: Mapping[str, Any], capsule_text: str) -> dict[str, Any]:
+    copied = dict(msg)
+    content = copied.get("content")
+    if isinstance(content, str):
+        copied["content"] = _insert_capsule_into_text(content, capsule_text)
+        return copied
+    if isinstance(content, list):
+        new_blocks: list[Any] = []
+        target_idx: Optional[int] = None
+        for idx, block in enumerate(content):
+            if isinstance(block, Mapping) and isinstance(block.get("text"), str):
+                bc = dict(block)
+                bc["text"] = strip_handoff_capsules(bc["text"])
+                if SUMMARY_END_MARKER in bc["text"] or target_idx is None:
+                    target_idx = idx
+                new_blocks.append(bc)
+            elif isinstance(block, str):
+                cleaned = strip_handoff_capsules(block)
+                if SUMMARY_END_MARKER in cleaned or target_idx is None:
+                    target_idx = idx
+                new_blocks.append(cleaned)
+            else:
+                new_blocks.append(block)
+        if target_idx is not None:
+            blk = new_blocks[target_idx]
+            if isinstance(blk, dict):
+                blk["text"] = _insert_capsule_into_text(str(blk.get("text") or ""), capsule_text)
+            elif isinstance(blk, str):
+                new_blocks[target_idx] = _insert_capsule_into_text(blk, capsule_text)
+        else:
+            new_blocks.append({"type": "text", "text": capsule_text})
+        copied["content"] = new_blocks
+        return copied
+    copied["content"] = _insert_capsule_into_text(_extract_text(content), capsule_text)
+    return copied
+
+
 def _build_default_compressor(
     *,
     model: str,
     context_length: int,
     hermes_cfg: Mapping[str, Any],
+    threshold_tokens_cap: Any = None,
 ) -> ContextEngine:
     # ContextCompressor is imported lazily inside the wrapper constructor because ContextEngine
     # plugins wrap Hermes's built-in summarizer rather than reimplementing summary prompts.
@@ -203,7 +300,7 @@ def _build_default_compressor(
         "model_thresholds": dict(comp_cfg.get("model_thresholds") or {})
         if isinstance(comp_cfg.get("model_thresholds"), Mapping)
         else {},
-        "threshold_tokens_cap": comp_cfg.get("threshold_tokens"),
+        "threshold_tokens_cap": coerce_threshold_tokens_cap(threshold_tokens_cap),
         "min_tail_user_messages": int(comp_cfg.get("min_tail_user_messages", 1) or 1),
         "tail_mode": str(comp_cfg.get("tail_mode", "lean") or "lean"),
     }
@@ -231,12 +328,8 @@ class IdleDecision:
 
 
 class IdleCompactEngine(ContextEngine):
-    """Wraps Hermes's ``ContextCompressor`` and adds cache-TTL-aware idle compaction."""
+    """Wraps Hermes's ``ContextCompressor`` with cache-TTL idle compaction, 180k cap & handoff capsules."""
 
-    # Keep outer preflight bounds at 0 so sub-threshold idle chats still reach
-    # should_compress_preflight() inside Hermes's turn prologue.
-    protect_first_n: int = 0
-    protect_last_n: int = 0
     emit_automatic_compaction_status: bool = False
 
     def __init__(
@@ -257,6 +350,12 @@ class IdleCompactEngine(ContextEngine):
         self.config: IdleCompactConfig = (
             config if config is not None else load_idle_compact_config(self._hermes_cfg)
         )
+        initial_cap = _resolve_initial_threshold_tokens_cap(
+            explicit_config=(config is not None),
+            config=self.config,
+            hermes_cfg=self._hermes_cfg,
+        )
+        self._threshold_tokens_cap: Optional[int] = initial_cap
         self._compressor: ContextEngine = (
             compressor
             if compressor is not None
@@ -264,8 +363,17 @@ class IdleCompactEngine(ContextEngine):
                 model=model,
                 context_length=context_length,
                 hermes_cfg=self._hermes_cfg,
+                threshold_tokens_cap=initial_cap,
             )
         )
+        self._unclamped_threshold_tokens: int = 0
+        if not self._delegate_supports_recompute():
+            raw_t = getattr(self._compressor, "threshold_tokens", 0)
+            if isinstance(raw_t, int) and not isinstance(raw_t, bool) and raw_t > 0:
+                self._unclamped_threshold_tokens = raw_t
+        if compressor is not None:
+            setattr(self._compressor, "threshold_tokens_cap", initial_cap)
+            self._recompute_threshold_tokens()
         self._clock: Callable[[], float] = clock
         self._model: str = model or str(getattr(self._compressor, "model", "") or "")
         self._provider: str = provider
@@ -280,16 +388,127 @@ class IdleCompactEngine(ContextEngine):
         self._pending_decision: Optional[IdleDecision] = None
         self._last_decision: Optional[IdleDecision] = None
         self._latched_stretch: Optional[tuple[float, int]] = None
+        self._last_capsule: Optional[HandoffCapsule] = None
         self.idle_compactions: int = 0
         self.fresh_resets: int = 0
         self.estimated_tokens_saved: int = 0
-        self.model_thresholds: dict[str, float] = dict(
+        self.capsules_emitted: int = 0
+        self.tool_chars_trimmed: int = 0
+        self._model_thresholds: dict[str, float] = dict(
             getattr(self._compressor, "model_thresholds", {}) or {}
         )
+        self._fallback_attrs: dict[str, Any] = {}
 
     @property
     def name(self) -> str:
         return "idle-compact"
+
+    @property
+    def last_capsule(self) -> Optional[HandoffCapsule]:
+        return self._last_capsule
+
+    @staticmethod
+    def _coerce_threshold_tokens_cap(value: Any) -> Optional[int]:
+        """Coerce ``threshold_tokens`` cap matching ``ContextCompressor._coerce_threshold_tokens_cap``."""
+        return coerce_threshold_tokens_cap(value)
+
+    def _delegate_supports_recompute(self) -> bool:
+        return callable(getattr(self._compressor, "_compute_threshold_tokens", None)) and callable(
+            getattr(self._compressor, "_apply_threshold_tokens_cap", None)
+        )
+
+    def _recompute_threshold_tokens(self) -> None:
+        """Invalidate cached trigger values and recompute ``threshold_tokens`` cleanly."""
+        if self._delegate_supports_recompute():
+            self._compressor._threshold_tokens = None  # type: ignore[attr-defined]
+            if hasattr(self._compressor, "_tail_token_budget"):
+                self._compressor._tail_token_budget = None  # type: ignore[attr-defined]
+            # Touch threshold_tokens so the delegate immediately derives and applies the cap.
+            _ = self._compressor.threshold_tokens
+            return
+
+        base = self._unclamped_threshold_tokens
+        ctx = self.context_length
+        if base <= 0 and ctx > 0:
+            base = int(ctx * self.threshold_percent)
+        cap = self._threshold_tokens_cap
+        if cap is not None and cap > 0:
+            effective_cap = min(cap, ctx) if ctx > 0 else cap
+            new_threshold = min(base, effective_cap) if base > 0 else effective_cap
+        else:
+            new_threshold = base
+        if new_threshold > 0 and hasattr(self._compressor, "threshold_tokens"):
+            self._compressor.threshold_tokens = int(new_threshold)
+
+    # Keep outer preflight bounds at 0 so sub-threshold idle chats still reach
+    # should_compress_preflight() inside Hermes's turn prologue, while forwarding
+    # live config writes directly to the wrapped compressor.
+    @property
+    def protect_first_n(self) -> int:
+        return 0
+
+    @protect_first_n.setter
+    def protect_first_n(self, value: int) -> None:
+        if hasattr(self._compressor, "protect_first_n"):
+            self._compressor.protect_first_n = value
+
+    @property
+    def protect_last_n(self) -> int:
+        return 0
+
+    @protect_last_n.setter
+    def protect_last_n(self, value: int) -> None:
+        if hasattr(self._compressor, "protect_last_n"):
+            self._compressor.protect_last_n = value
+
+    @property
+    def threshold_tokens_cap(self) -> Optional[int]:
+        return self._threshold_tokens_cap
+
+    @threshold_tokens_cap.setter
+    def threshold_tokens_cap(self, value: Any) -> None:
+        cap = self._coerce_threshold_tokens_cap(value)
+        with self._lock:
+            self._threshold_tokens_cap = cap
+        setattr(self._compressor, "threshold_tokens_cap", cap)
+        self._recompute_threshold_tokens()
+
+    @property
+    def _threshold_tokens(self) -> Optional[int]:
+        if hasattr(self._compressor, "_threshold_tokens"):
+            return getattr(self._compressor, "_threshold_tokens")
+        return self.threshold_tokens
+
+    @_threshold_tokens.setter
+    def _threshold_tokens(self, value: Optional[int]) -> None:
+        if hasattr(self._compressor, "_threshold_tokens"):
+            self._compressor._threshold_tokens = value  # type: ignore[attr-defined]
+        elif value is None:
+            self._recompute_threshold_tokens()
+        elif hasattr(self._compressor, "threshold_tokens"):
+            self._unclamped_threshold_tokens = int(value)
+            self._compressor.threshold_tokens = int(value)
+
+    @property
+    def _tail_token_budget(self) -> Optional[int]:
+        if hasattr(self._compressor, "_tail_token_budget"):
+            return getattr(self._compressor, "_tail_token_budget")
+        return self.tail_token_budget
+
+    @_tail_token_budget.setter
+    def _tail_token_budget(self, value: Optional[int]) -> None:
+        if hasattr(self._compressor, "_tail_token_budget"):
+            self._compressor._tail_token_budget = value  # type: ignore[attr-defined]
+
+    @property
+    def model_thresholds(self) -> dict[str, float]:
+        return self._model_thresholds
+
+    @model_thresholds.setter
+    def model_thresholds(self, value: Mapping[str, float]) -> None:
+        self._model_thresholds = dict(value or {})
+        if hasattr(self._compressor, "model_thresholds"):
+            self._compressor.model_thresholds = dict(self._model_thresholds)
 
     # ── Forwarded state read/written by Hermes's compressor/lifecycle machinery ──
 
@@ -330,6 +549,8 @@ class IdleCompactEngine(ContextEngine):
 
     @threshold_tokens.setter
     def threshold_tokens(self, value: int) -> None:
+        if not self._delegate_supports_recompute() and isinstance(value, int) and not isinstance(value, bool):
+            self._unclamped_threshold_tokens = value
         if hasattr(self._compressor, "threshold_tokens"):
             self._compressor.threshold_tokens = value
 
@@ -342,6 +563,9 @@ class IdleCompactEngine(ContextEngine):
     def context_length(self, value: int) -> None:
         if hasattr(self._compressor, "context_length"):
             self._compressor.context_length = value
+        if not self._delegate_supports_recompute() and isinstance(value, int) and value > 0:
+            self._unclamped_threshold_tokens = int(value * self.threshold_percent)
+            self._recompute_threshold_tokens()
 
     @property
     def compression_count(self) -> int:
@@ -361,6 +585,9 @@ class IdleCompactEngine(ContextEngine):
     def threshold_percent(self, value: float) -> None:
         if hasattr(self._compressor, "threshold_percent"):
             self._compressor.threshold_percent = value
+        if not self._delegate_supports_recompute() and self.context_length > 0:
+            self._unclamped_threshold_tokens = int(self.context_length * float(value))
+            self._recompute_threshold_tokens()
 
     @property
     def awaiting_real_usage_after_compression(self) -> bool:
@@ -413,6 +640,106 @@ class IdleCompactEngine(ContextEngine):
     def tail_token_budget(self, value: int) -> None:
         if hasattr(self._compressor, "tail_token_budget"):
             self._compressor.tail_token_budget = value
+
+    # Live compression config reload attributes forwarded to the wrapped ContextCompressor
+    # (see Hermes tui_gateway/session_compression.py:_apply_live_compression_config).
+    def _get_forwarded(self, attr: str, default: Any = None) -> Any:
+        if hasattr(self._compressor, attr):
+            return getattr(self._compressor, attr)
+        return self._fallback_attrs.get(attr, default)
+
+    def _set_forwarded(self, attr: str, value: Any) -> None:
+        if hasattr(self._compressor, attr):
+            setattr(self._compressor, attr, value)
+        else:
+            self._fallback_attrs[attr] = value
+
+    @property
+    def proactive_prune_tokens(self) -> int:
+        return int(self._get_forwarded("proactive_prune_tokens", 0) or 0)
+
+    @proactive_prune_tokens.setter
+    def proactive_prune_tokens(self, value: int) -> None:
+        self._set_forwarded("proactive_prune_tokens", value)
+
+    @property
+    def proactive_prune_min_result_chars(self) -> int:
+        return int(self._get_forwarded("proactive_prune_min_result_chars", 8000) or 8000)
+
+    @proactive_prune_min_result_chars.setter
+    def proactive_prune_min_result_chars(self, value: int) -> None:
+        self._set_forwarded("proactive_prune_min_result_chars", value)
+
+    @property
+    def proactive_prune_min_reclaim_tokens(self) -> int:
+        return int(self._get_forwarded("proactive_prune_min_reclaim_tokens", 4096) or 4096)
+
+    @proactive_prune_min_reclaim_tokens.setter
+    def proactive_prune_min_reclaim_tokens(self, value: int) -> None:
+        self._set_forwarded("proactive_prune_min_reclaim_tokens", value)
+
+    @property
+    def min_tail_user_messages(self) -> int:
+        return int(self._get_forwarded("min_tail_user_messages", 1) or 1)
+
+    @min_tail_user_messages.setter
+    def min_tail_user_messages(self, value: int) -> None:
+        self._set_forwarded("min_tail_user_messages", value)
+
+    @property
+    def _config_threshold_percent(self) -> float:
+        return float(self._get_forwarded("_config_threshold_percent", self.threshold_percent))
+
+    @_config_threshold_percent.setter
+    def _config_threshold_percent(self, value: float) -> None:
+        self._set_forwarded("_config_threshold_percent", value)
+
+    @property
+    def _configured_threshold_percent(self) -> float:
+        return float(self._get_forwarded("_configured_threshold_percent", self.threshold_percent))
+
+    @_configured_threshold_percent.setter
+    def _configured_threshold_percent(self, value: float) -> None:
+        self._set_forwarded("_configured_threshold_percent", value)
+
+    @property
+    def _base_threshold_percent(self) -> float:
+        return float(self._get_forwarded("_base_threshold_percent", self.threshold_percent))
+
+    @_base_threshold_percent.setter
+    def _base_threshold_percent(self, value: float) -> None:
+        self._set_forwarded("_base_threshold_percent", value)
+
+    @property
+    def _config_context_length(self) -> Optional[int]:
+        return self._get_forwarded("_config_context_length", None)
+
+    @_config_context_length.setter
+    def _config_context_length(self, value: Optional[int]) -> None:
+        self._set_forwarded("_config_context_length", value)
+
+    @property
+    def _resolved_context_length(self) -> Optional[int]:
+        return self._get_forwarded("_resolved_context_length", None)
+
+    @_resolved_context_length.setter
+    def _resolved_context_length(self, value: Optional[int]) -> None:
+        self._set_forwarded("_resolved_context_length", value)
+
+    def _effective_threshold_percent(self, context_length: int, threshold_percent: float) -> float:
+        fn = getattr(self._compressor, "_effective_threshold_percent", None)
+        if callable(fn):
+            return float(fn(context_length, threshold_percent))
+        return float(threshold_percent)
+
+    def preview_threshold_tokens(self, model: str, context_length: int, provider: str = "") -> int:
+        fn = getattr(self._compressor, "preview_threshold_tokens", None)
+        if callable(fn):
+            return int(fn(model, context_length, provider))
+        threshold = int(context_length * self.threshold_percent)
+        if self._threshold_tokens_cap is not None and self._threshold_tokens_cap > 0:
+            threshold = min(threshold, min(self._threshold_tokens_cap, context_length))
+        return threshold
 
     @property
     def _is_context_summary_message(self) -> Callable[[Any], bool]:
@@ -471,6 +798,10 @@ class IdleCompactEngine(ContextEngine):
 
     def has_content_to_compress(self, messages: list[dict[str, Any]]) -> bool:
         return bool(self._compressor.has_content_to_compress(messages))
+
+    @property
+    def prune_needs_session_store(self) -> bool:
+        return bool(getattr(self._compressor, "prune_needs_session_store", False))
 
     def prune_tool_results_only(
         self,
@@ -543,6 +874,7 @@ class IdleCompactEngine(ContextEngine):
             self._last_decision = None
             self._latched_stretch = None
             self._observed_ttl_seconds = None
+            self._last_capsule = None
         self._compressor.on_session_reset()
         self._sync_from_compressor()
 
@@ -562,7 +894,8 @@ class IdleCompactEngine(ContextEngine):
             if api_mode:
                 self._api_mode = api_mode
         if hasattr(self._compressor, "model_thresholds"):
-            self._compressor.model_thresholds = dict(self.model_thresholds)
+            self._compressor.model_thresholds = dict(self._model_thresholds)
+        setattr(self._compressor, "threshold_tokens_cap", self._threshold_tokens_cap)
         self._compressor.update_model(
             model=model,
             context_length=context_length,
@@ -571,6 +904,10 @@ class IdleCompactEngine(ContextEngine):
             provider=provider,
             api_mode=api_mode,
         )
+        if not self._delegate_supports_recompute():
+            if context_length > 0:
+                self._unclamped_threshold_tokens = int(context_length * self.threshold_percent)
+            self._recompute_threshold_tokens()
         self._sync_from_compressor()
 
     def update_from_response(self, usage: dict[str, Any]) -> None:
@@ -763,7 +1100,11 @@ class IdleCompactEngine(ContextEngine):
             return False
 
     def _build_fresh_handoff_messages(
-        self, messages: list[dict[str, Any]], decision: IdleDecision
+        self,
+        messages: list[dict[str, Any]],
+        decision: IdleDecision,
+        *,
+        capsule_text: str = "",
     ) -> Optional[list[dict[str, Any]]]:
         incoming_idx = _find_incoming_user_index(messages)
         if incoming_idx is None or incoming_idx <= 0:
@@ -772,14 +1113,17 @@ class IdleCompactEngine(ContextEngine):
         if isinstance(messages[0], Mapping) and messages[0].get("role") == "system":
             result.append(_clean_copy(messages[0]))
         gap_m = int(round(decision.idle_seconds / 60.0))
+        body = (
+            f"[IDLE COMPACTION HANDOFF]\n"
+            f"Prior working context (~{decision.estimated_tokens:,} tokens) was reset after "
+            f"{gap_m}m idle (TTL {decision.ttl_seconds}s via {decision.ttl_source}). "
+            f"Older turns remain searchable via session_search if needed."
+        )
+        if capsule_text:
+            body = f"{body}\n\n{capsule_text}"
         handoff_msg: dict[str, Any] = {
             "role": "user",
-            "content": (
-                f"[IDLE COMPACTION HANDOFF]\n"
-                f"Prior working context (~{decision.estimated_tokens:,} tokens) was reset after "
-                f"{gap_m}m idle (TTL {decision.ttl_seconds}s via {decision.ttl_source}). "
-                f"Older turns remain searchable via session_search if needed."
-            ),
+            "content": body,
             "_compressed_summary": True,
         }
         result.append(handoff_msg)
@@ -793,8 +1137,82 @@ class IdleCompactEngine(ContextEngine):
             result.append(reply_copy)
         result.append(incoming_copy)
         if _rough_messages_tokens(result) >= _rough_messages_tokens(messages):
+            if capsule_text:
+                return self._build_fresh_handoff_messages(messages, decision, capsule_text="")
             return None
         return result
+
+    def _inject_capsule_into_result(
+        self,
+        result: list[dict[str, Any]],
+        capsule: HandoffCapsule,
+        *,
+        before_tokens: int,
+    ) -> tuple[list[dict[str, Any]], bool]:
+        """Inject a rendered ``[HANDOFF_CAPSULE v1]`` block into compacted ``result``."""
+        max_chars = self.config.handoff_capsule_max_chars
+        if not self.config.handoff_capsule_enabled or max_chars <= 0 or capsule.is_empty():
+            return result, False
+
+        capsule_text = render_handoff_capsule(capsule, max_chars=max_chars)
+        if not capsule_text:
+            return result, False
+
+        def _apply(text_block: str) -> list[dict[str, Any]]:
+            # Strip stale capsules from any summary carriers before injecting the fresh merged one.
+            cleaned_result: list[dict[str, Any]] = []
+            target_idx: Optional[int] = None
+            for idx, msg in enumerate(result):
+                if not isinstance(msg, Mapping):
+                    cleaned_result.append(msg)  # type: ignore[arg-type]
+                    continue
+                if bool(msg.get("_compressed_summary")) or _is_compaction_summary(msg):
+                    if target_idx is None:
+                        target_idx = idx
+                    mc = dict(msg)
+                    if isinstance(mc.get("content"), str):
+                        mc["content"] = strip_handoff_capsules(mc["content"])
+                    cleaned_result.append(mc)
+                else:
+                    cleaned_result.append(dict(msg))
+
+            if target_idx is not None:
+                cleaned_result[target_idx] = _inject_capsule_into_message(
+                    cleaned_result[target_idx], text_block
+                )
+                return cleaned_result
+
+            # Fallback if a custom delegate returned a shrunk list without a summary carrier.
+            insert_at = (
+                1
+                if cleaned_result
+                and isinstance(cleaned_result[0], Mapping)
+                and cleaned_result[0].get("role") == "system"
+                else 0
+            )
+            cleaned_result.insert(
+                insert_at,
+                {"role": "user", "content": text_block, "_compressed_summary": True},
+            )
+            return cleaned_result
+
+        candidate = _apply(capsule_text)
+        # Never allow capsule injection to violate Hermes's anti-growth invariant on tiny transcripts.
+        base_after = _rough_messages_tokens(result)
+        if before_tokens > 0 and base_after < before_tokens:
+            cand_tokens = _rough_messages_tokens(candidate)
+            if cand_tokens >= before_tokens:
+                headroom_chars = max(0, (before_tokens - base_after - 1) * 4)
+                if headroom_chars >= 180:
+                    smaller = render_handoff_capsule(
+                        capsule, max_chars=min(max_chars, headroom_chars)
+                    )
+                    if smaller:
+                        candidate_small = _apply(smaller)
+                        if _rough_messages_tokens(candidate_small) < before_tokens:
+                            return candidate_small, True
+                return result, False
+        return candidate, True
 
     def compress(
         self,
@@ -805,7 +1223,7 @@ class IdleCompactEngine(ContextEngine):
         memory_context: str = "",
         bypass_cooldown: bool = False,
     ) -> list[dict[str, Any]]:
-        """Compact ``messages``: optional long-idle reset when configured, else ContextCompressor."""
+        """Compact ``messages`` with JSON tool-envelope trimming and deterministic handoff capsule."""
         with self._lock:
             pending = self._pending_decision
             self._pending_decision = None
@@ -813,6 +1231,23 @@ class IdleCompactEngine(ContextEngine):
                 self._latched_stretch = pending.stretch_key
 
         before_tokens = _rough_messages_tokens(messages)
+
+        capsule: Optional[HandoffCapsule] = None
+        capsule_text = ""
+        if self.config.handoff_capsule_enabled and self.config.handoff_capsule_max_chars > 0:
+            try:
+                capsule = extract_handoff_capsule(
+                    messages, max_chars=self.config.handoff_capsule_max_chars
+                )
+                if not capsule.is_empty():
+                    capsule_text = render_handoff_capsule(
+                        capsule, max_chars=self.config.handoff_capsule_max_chars
+                    )
+            except Exception as exc:
+                logger.warning("idle-compact handoff capsule extraction failed; continuing: %s", exc)
+                capsule = None
+                capsule_text = ""
+
         if (
             pending is not None
             and pending.fresh_reset
@@ -820,19 +1255,47 @@ class IdleCompactEngine(ContextEngine):
             and not focus_topic
         ):
             try:
-                candidate = self._build_fresh_handoff_messages(messages, pending)
+                candidate = self._build_fresh_handoff_messages(
+                    messages, pending, capsule_text=capsule_text
+                )
                 if candidate is not None:
                     after_tokens = _rough_messages_tokens(candidate)
+                    emitted = bool(
+                        capsule_text
+                        and any(
+                            CAPSULE_BEGIN in _extract_text(m.get("content"))
+                            for m in candidate
+                            if isinstance(m, Mapping)
+                        )
+                    )
                     with self._lock:
                         self.idle_compactions += 1
                         self.fresh_resets += 1
                         self.estimated_tokens_saved += max(0, before_tokens - after_tokens)
+                        if emitted:
+                            self.capsules_emitted += 1
+                            self._last_capsule = capsule
                     return candidate
             except Exception as exc:
                 logger.warning("idle-compact fresh reset failed; falling back to summary: %s", exc)
 
+        # Deterministically trim oversized role="tool" JSON/stdout payloads before summarization.
+        work_messages = messages
+        trimmed_chars = 0
+        if self.config.tool_envelope_trim_chars > 0:
+            try:
+                trimmed_list, _trimmed_count, trimmed_chars = trim_tool_envelopes_in_messages(
+                    messages, max_chars=self.config.tool_envelope_trim_chars
+                )
+                if trimmed_chars > 0:
+                    work_messages = trimmed_list
+            except Exception as exc:
+                logger.warning("idle-compact tool-envelope trimming failed; continuing untrimmed: %s", exc)
+                work_messages = messages
+                trimmed_chars = 0
+
         result = self._compressor.compress(
-            messages,
+            work_messages,
             current_tokens=current_tokens,
             focus_topic=focus_topic,
             force=force,
@@ -842,15 +1305,45 @@ class IdleCompactEngine(ContextEngine):
         self._sync_from_compressor()
 
         made_progress = bool(getattr(self._compressor, "_last_compression_made_progress", False))
-        if not made_progress and result is not messages and len(result) < len(messages):
+        if not made_progress and result is not work_messages and len(result) < len(work_messages):
             made_progress = True
 
-        if pending is not None and made_progress:
+        if made_progress:
+            emitted = False
+            if capsule is not None and not capsule.is_empty():
+                try:
+                    result, emitted = self._inject_capsule_into_result(
+                        result, capsule, before_tokens=before_tokens
+                    )
+                except Exception as exc:
+                    logger.warning("idle-compact handoff capsule injection failed; continuing: %s", exc)
             after_tokens = _rough_messages_tokens(result)
             with self._lock:
-                self.idle_compactions += 1
-                self.estimated_tokens_saved += max(0, before_tokens - after_tokens)
-        return result
+                if trimmed_chars > 0:
+                    self.tool_chars_trimmed += trimmed_chars
+                if emitted:
+                    self.capsules_emitted += 1
+                    self._last_capsule = capsule
+                if pending is not None:
+                    self.idle_compactions += 1
+                    self.estimated_tokens_saved += max(0, before_tokens - after_tokens)
+            return result
+
+        # Delegate skipped summarization, but deterministic tool trimming itself may have reclaimed tokens.
+        if (
+            trimmed_chars > 0
+            and _rough_messages_tokens(result) < before_tokens
+            and not self.get_active_compression_failure_cooldown()
+        ):
+            after_tokens = _rough_messages_tokens(result)
+            with self._lock:
+                self.tool_chars_trimmed += trimmed_chars
+                if pending is not None:
+                    self.idle_compactions += 1
+                    self.estimated_tokens_saved += max(0, before_tokens - after_tokens)
+            return result
+
+        return messages
 
     def get_status(self) -> dict[str, Any]:
         status: dict[str, Any]
@@ -872,9 +1365,15 @@ class IdleCompactEngine(ContextEngine):
                     "min_tokens": self.config.min_tokens,
                     "min_growth_tokens": self.config.min_growth_tokens,
                     "fresh_reset_after_seconds": self.config.fresh_reset_after_seconds,
+                    "threshold_tokens_cap": self._threshold_tokens_cap,
+                    "handoff_capsule_enabled": self.config.handoff_capsule_enabled,
+                    "handoff_capsule_max_chars": self.config.handoff_capsule_max_chars,
+                    "tool_envelope_trim_chars": self.config.tool_envelope_trim_chars,
                     "idle_compactions": self.idle_compactions,
                     "fresh_resets": self.fresh_resets,
                     "estimated_tokens_saved": self.estimated_tokens_saved,
+                    "capsules_emitted": self.capsules_emitted,
+                    "tool_chars_trimmed": self.tool_chars_trimmed,
                 }
             )
             if self._last_decision is not None:
@@ -889,9 +1388,10 @@ class IdleCompactEngine(ContextEngine):
                 model=self._model or str(getattr(self._compressor, "model", "") or ""),
                 context_length=self.context_length,
                 hermes_cfg=self._hermes_cfg,
+                threshold_tokens_cap=self._threshold_tokens_cap,
             )
             if hasattr(inner_clone, "model_thresholds"):
-                inner_clone.model_thresholds = dict(self.model_thresholds)
+                inner_clone.model_thresholds = dict(self._model_thresholds)
         except Exception:
             inner_clone = self._compressor.clone_for_agent()
 
@@ -904,5 +1404,6 @@ class IdleCompactEngine(ContextEngine):
             model=self._model,
             provider=self._provider,
         )
-        clone.model_thresholds = dict(self.model_thresholds)
+        clone.model_thresholds = dict(self._model_thresholds)
+        clone.threshold_tokens_cap = self._threshold_tokens_cap
         return clone

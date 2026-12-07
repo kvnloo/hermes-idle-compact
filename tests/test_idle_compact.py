@@ -354,6 +354,34 @@ class IdleCompactTests(unittest.TestCase):
         clone.update_model("gemini-4-neon", 1_048_576, provider="antigravity-agy")
         self.assertEqual(clone.get_status()["resolved_ttl_seconds"], 300)
         self.assertEqual(engine.get_status()["resolved_ttl_seconds"], 3600)
+        self.assertEqual(clone.threshold_tokens_cap, 180_000)
+        self.assertEqual(clone.threshold_tokens, 180_000)
+
+    def test_status_formatting_and_config_aliases(self) -> None:
+        cfg = IdleCompactConfig.from_mapping(
+            {
+                "handoff_threshold_tokens_cap": "165000",
+                "handoff_capsule_enabled": True,
+                "tool_envelope_trim_chars": 2000,
+                "handoff_capsule_max_chars": 2800,
+            }
+        )
+        self.assertEqual(cfg.threshold_tokens_cap, 165_000)
+        self.assertTrue(cfg.handoff_capsule_enabled)
+        self.assertEqual(cfg.tool_envelope_trim_chars, 2000)
+        self.assertEqual(cfg.handoff_capsule_max_chars, 2800)
+
+        comp = _StubCompressor(threshold_tokens=500_000, context_length=1_000_000)
+        engine = IdleCompactEngine(config=cfg, compressor=comp, hermes_cfg={}, provider="antigravity-agy")
+        status = engine.get_status()
+        self.assertEqual(status["threshold_tokens_cap"], 165_000)
+        self.assertEqual(status["threshold_tokens"], 165_000)
+        self.assertEqual(status["capsules_emitted"], 0)
+        self.assertEqual(status["tool_chars_trimmed"], 0)
+        rendered = pkg.format_idle_compact_status(status)
+        self.assertIn("threshold_cap=165,000", rendered)
+        self.assertIn("capsules=0", rendered)
+        self.assertIn("tool_chars_trimmed=0", rendered)
 
 
 if __name__ == "__main__":

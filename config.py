@@ -16,6 +16,47 @@ DEFAULT_MIN_TOKENS: int = 32_000
 DEFAULT_MIN_GROWTH_TOKENS: int = 16_000
 DEFAULT_INCLUDE_MACHINE_PACED: bool = False
 DEFAULT_FRESH_RESET_AFTER_SECONDS: int = 0
+DEFAULT_THRESHOLD_TOKENS_CAP: int = 180_000
+DEFAULT_HANDOFF_CAPSULE_ENABLED: bool = True
+DEFAULT_TOOL_ENVELOPE_TRIM_CHARS: int = 2_500
+DEFAULT_HANDOFF_CAPSULE_MAX_CHARS: int = 3_200
+
+
+def coerce_threshold_tokens_cap(value: Any) -> Optional[int]:
+    """Normalize a ``threshold_tokens`` cap to a positive int, or ``None`` for no cap.
+
+    Matches ``ContextCompressor._coerce_threshold_tokens_cap`` semantics while safely
+    coercing ints, finite floats, numeric strings, and ``None`` (rejecting booleans).
+    """
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if value > 0 else None
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            return None
+        ivalue = int(value)
+        return ivalue if ivalue > 0 else None
+    if isinstance(value, str):
+        raw = value.strip()
+        if not raw:
+            return None
+        try:
+            ivalue = int(raw)
+        except ValueError:
+            try:
+                fvalue = float(raw)
+            except ValueError:
+                return None
+            if not math.isfinite(fvalue):
+                return None
+            ivalue = int(fvalue)
+        return ivalue if ivalue > 0 else None
+    try:
+        ivalue = int(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return ivalue if ivalue > 0 else None
 
 
 def parse_duration_seconds(value: Any, default: Optional[int] = None) -> Optional[int]:
@@ -102,6 +143,10 @@ class IdleCompactConfig:
     ttl_by_model: tuple[tuple[str, int], ...] = ()
     include_machine_paced: bool = DEFAULT_INCLUDE_MACHINE_PACED
     fresh_reset_after_seconds: int = DEFAULT_FRESH_RESET_AFTER_SECONDS
+    threshold_tokens_cap: Optional[int] = DEFAULT_THRESHOLD_TOKENS_CAP
+    handoff_capsule_enabled: bool = DEFAULT_HANDOFF_CAPSULE_ENABLED
+    tool_envelope_trim_chars: int = DEFAULT_TOOL_ENVELOPE_TRIM_CHARS
+    handoff_capsule_max_chars: int = DEFAULT_HANDOFF_CAPSULE_MAX_CHARS
 
     @classmethod
     def from_mapping(cls, raw: Optional[Mapping[str, Any]]) -> "IdleCompactConfig":
@@ -112,6 +157,12 @@ class IdleCompactConfig:
         fresh_secs = parse_duration_seconds(
             raw.get("fresh_reset_after_seconds"), DEFAULT_FRESH_RESET_AFTER_SECONDS
         )
+        if "threshold_tokens_cap" in raw:
+            cap = coerce_threshold_tokens_cap(raw.get("threshold_tokens_cap"))
+        elif "handoff_threshold_tokens_cap" in raw:
+            cap = coerce_threshold_tokens_cap(raw.get("handoff_threshold_tokens_cap"))
+        else:
+            cap = DEFAULT_THRESHOLD_TOKENS_CAP
         return cls(
             enabled=_coerce_bool(raw.get("enabled"), DEFAULT_ENABLED),
             idle_seconds=max(0, idle_secs if idle_secs is not None else DEFAULT_IDLE_SECONDS),
@@ -127,6 +178,20 @@ class IdleCompactConfig:
             ),
             fresh_reset_after_seconds=max(
                 0, fresh_secs if fresh_secs is not None else DEFAULT_FRESH_RESET_AFTER_SECONDS
+            ),
+            threshold_tokens_cap=cap,
+            handoff_capsule_enabled=_coerce_bool(
+                raw.get("handoff_capsule_enabled"), DEFAULT_HANDOFF_CAPSULE_ENABLED
+            ),
+            tool_envelope_trim_chars=_coerce_int(
+                raw.get("tool_envelope_trim_chars"),
+                DEFAULT_TOOL_ENVELOPE_TRIM_CHARS,
+                minimum=0,
+            ),
+            handoff_capsule_max_chars=_coerce_int(
+                raw.get("handoff_capsule_max_chars"),
+                DEFAULT_HANDOFF_CAPSULE_MAX_CHARS,
+                minimum=0,
             ),
         )
 
@@ -163,6 +228,11 @@ def load_idle_compact_config(raw_config: Optional[Mapping[str, Any]] = None) -> 
         "ttl_by_model",
         "include_machine_paced",
         "fresh_reset_after_seconds",
+        "threshold_tokens_cap",
+        "handoff_threshold_tokens_cap",
+        "handoff_capsule_enabled",
+        "tool_envelope_trim_chars",
+        "handoff_capsule_max_chars",
     }
     if any(k in cfg for k in known):
         return IdleCompactConfig.from_mapping(cfg)

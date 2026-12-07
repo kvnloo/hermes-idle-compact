@@ -1,8 +1,12 @@
 # idle-compact
 
-Cache-TTL-aware automatic idle compaction for [Hermes Agent](https://github.com/NousResearch/hermes-agent).
+Cache-TTL-aware automatic idle compaction, 180k mid-turn threshold cap, deterministic zero-LLM handoff capsules, and JSON tool-envelope trimming for [Hermes Agent](https://github.com/NousResearch/hermes-agent).
 
-When you return to a conversation after its provider prompt cache has expired, `idle-compact` summarizes older middle turns **before** re-sending the stale cold prefix, saving uncached prompt-cache rewrite tokens while automatically respecting both **5-minute** (Gemini / Antigravity / OpenRouter / standard API) and **1-hour** (Claude subscription / DirectSDK) cache lifetimes.
+When you return to a conversation after its provider prompt cache has expired — or when a long coding session crosses the configured token threshold cap (default `180,000` tokens) — `idle-compact`:
+
+1. **Extracts a deterministic zero-LLM `[HANDOFF_CAPSULE v1]`** preserving verbatim owner asks, explicit decisions & constraints, active file/branch/PR/commit artifacts, unresolved blockers, and latest verification receipts (with built-in secret redaction and lossless multi-round carryover across consecutive compactions).
+2. **Deterministically trims oversized `role="tool"` JSON/stdout payloads** (default `> 2,500` chars) before summarization while keeping structural keys (`ok`, `success`, `status`, `exit_code`, `error`, `stderr`, `path`, `file`, `command`, `url`, `pr_url`) plus head/tail previews and exact `[trimmed N chars]` markers.
+3. **Respects provider prompt-cache lifetimes** automatically (**5m** Gemini/Antigravity/OpenRouter/API vs **1h** Claude subscription/DirectSDK) and supports Hermes live compression config hot-reload (`threshold_tokens_cap` & `_coerce_threshold_tokens_cap`).
 
 ## Why this exists
 
@@ -51,12 +55,23 @@ idle_compact:
   min_growth_tokens: 16000        # require growth since previous compaction
   include_machine_paced: false    # skip cron / oneshot / subagent / api_server
   fresh_reset_after_seconds: 0    # optional multi-hour zero-LLM hard reset (0 = off)
+  threshold_tokens_cap: 180000    # 180k mid-turn auto-handoff cap (null or 0 = ratio only; alias: handoff_threshold_tokens_cap)
+  handoff_capsule_enabled: true   # inject deterministic [HANDOFF_CAPSULE v1] across compactions
+  handoff_capsule_max_chars: 3200 # character budget for rendered handoff capsule
+  tool_envelope_trim_chars: 2500  # trim oversized role="tool" JSON/stdout payloads before summarization (0 = off)
   ttl_by_provider:
     antigravity-agy: 5m
     claude-subscription-directsdk-experimental: 1h
   ttl_by_model:
     gemini-pro-orchestrator-neon: 300
 ```
+
+## Deterministic Handoff Capsule & Tool-Envelope Trimming
+
+- **Multi-compaction carryover:** On every compaction (idle-gap, 180k threshold, manual `/compress`, or optional fresh reset), `idle-compact` parses any prior `[HANDOFF_CAPSULE v1]` block in the transcript and merges it before applying anchor+recency caps — so Turn-1 owner asks and standing constraints survive 3, 5, or 10+ consecutive compactions even if an LLM summarizer drops them.
+- **Secret redaction:** API keys (`sk-ant-...`, `sk-...`, `ghp_...`, `AIza...`, JWTs), `Authorization: Bearer` headers, URL credentials, private keys, and secret assignments are redacted deterministically before capsule rendering while preserving non-secret numeric knobs like `threshold_tokens: 180000`.
+- **JSON tool-envelope trimmer:** Oversized `role="tool"` JSON objects keep structural metadata keys intact and replace bloated payload fields (`stdout`, `output`, `items`, etc.) with head+tail previews and `[trimmed N chars]` markers before summarization.
+- **Live config reload compatibility:** Exposes `threshold_tokens_cap`, `_coerce_threshold_tokens_cap`, and forwarded `ContextCompressor` settings so Hermes's `tui_gateway/session_compression.py` hot-reload path works cleanly without `AttributeError`.
 
 Inspect active settings and savings anytime in chat with `/idle-compact`.
 
