@@ -799,6 +799,10 @@ class IdleCompactEngine(ContextEngine):
     def has_content_to_compress(self, messages: list[dict[str, Any]]) -> bool:
         return bool(self._compressor.has_content_to_compress(messages))
 
+    @property
+    def prune_needs_session_store(self) -> bool:
+        return bool(getattr(self._compressor, "prune_needs_session_store", False))
+
     def prune_tool_results_only(
         self,
         messages: list[dict[str, Any]],

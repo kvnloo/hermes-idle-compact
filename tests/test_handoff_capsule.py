@@ -880,6 +880,28 @@ class HandoffCapsuleAndTrimmerTests(unittest.TestCase):
         self.assertTrue(any("acd77ab" in a for a in cap.active_artifacts))
         self.assertTrue(any("pull/1" in a for a in cap.active_artifacts))
 
+    def test_prune_needs_session_store_forwards_to_wrapped_compressor(self) -> None:
+        comp_true = _ForgetfulCompressor(threshold_tokens=180_000)
+        comp_true.prune_needs_session_store = True
+        engine_true = IdleCompactEngine(config=IdleCompactConfig(), compressor=comp_true)
+        self.assertTrue(engine_true.prune_needs_session_store)
+
+        comp_false = _ForgetfulCompressor(threshold_tokens=180_000)
+        comp_false.prune_needs_session_store = False
+        engine_false = IdleCompactEngine(config=IdleCompactConfig(), compressor=comp_false)
+        self.assertFalse(engine_false.prune_needs_session_store)
+
+        # Default ContextCompressor on Hermes sets prune_needs_session_store=True;
+        # verify the wrapper surfaces it to agent.turn_preflight._proactive_tool_result_prune.
+        try:
+            from agent.context_compressor import ContextCompressor
+        except ImportError:
+            return
+        real_cc = ContextCompressor(model="claude-opus-5-5")
+        wrapped = IdleCompactEngine(config=IdleCompactConfig(), compressor=real_cc)
+        self.assertTrue(bool(getattr(real_cc, "prune_needs_session_store", False)))
+        self.assertTrue(wrapped.prune_needs_session_store)
+
 
 if __name__ == "__main__":
     unittest.main()
